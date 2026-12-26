@@ -113,6 +113,74 @@ For a compiled backend, build first and then run `npm.cmd start -w server`. The 
 | `ADMIN_EMAIL` | Admin account email used by the seed command | `admin@example.com` placeholder |
 | `ADMIN_PASSWORD` | Admin account password used by the seed command | Replace the placeholder locally |
 | `SIMULATOR_INTERVAL_MS` | Demo delivery interval in milliseconds | `1000` |
+| `VITE_API_URL` | Public API origin baked into the Vite client build; the WebSocket client derives `ws:` or `wss:` from this URL | `http://localhost:4000` locally |
+
+## Production deployment
+
+This split deployment keeps the browser client static and runs the Express/WebSocket process as a long-lived Render web service.
+
+### Render backend
+
+Create a **Node Web Service** from this repository with:
+
+| Setting | Value |
+|---|---|
+| Root Directory | `server` |
+| Build Command | `npm install --include=dev && npm run build` |
+| Start Command | `npm start` |
+| Health Check Path | `/api/health` |
+
+The service must use a long-lived Web Service so its WebSocket server and simulator can stay active. Render provides `PORT`; the backend binds to `0.0.0.0` and uses that port. Do not add a second simulator start command.
+
+Set these variables in **Render**, not Vercel:
+
+| Variable | Production value |
+|---|---|
+| `MONGODB_URI` | MongoDB Atlas SRV URI for the production database and database user |
+| `JWT_SECRET` | A generated, private value of at least 24 characters |
+| `JWT_EXPIRES_IN` | Optional; defaults to `7d` |
+| `CLIENT_URL` | Exact Vercel origin, such as `https://your-project.vercel.app`; multiple trusted origins may be comma-separated |
+| `REDIS_URL` | Upstash **TCP** connection URL, normally `rediss://default:<token>@<endpoint>:<port>` |
+| `GEMINI_API_KEY` | Optional private provider key; keep it only on Render |
+| `GEMINI_MODEL` | Optional; defaults to `gemini-3.8-flash` |
+| `SIMULATOR_INTERVAL_MS` | Optional; defaults to `1000` |
+| `PORT` | Supplied by Render; do not set a fixed production port |
+
+`ADMIN_EMAIL` and `ADMIN_PASSWORD` are only needed by the one-off `npm run seed:admin` command. They are not needed by the running server after the admin account has been seeded. If seeding in Render, add them temporarily as Render environment variables, run the command once from the service shell, then remove `ADMIN_PASSWORD` from the service environment. Never put either value in the Vercel project.
+
+### Vercel frontend
+
+Create a Vercel project from the same repository with:
+
+| Setting | Value |
+|---|---|
+| Root Directory | `client` |
+| Framework Preset | Vite |
+| Build Command | `npm run build` |
+| Output Directory | `dist` |
+
+Set `VITE_API_URL` in Vercel to the Render service origin, for example `https://your-service.onrender.com` (no `/api` suffix). It is a public build-time URL, not a secret. The client converts `https:` to `wss:` for live updates. Do not put `JWT_SECRET`, database credentials, Redis tokens, admin passwords or Gemini keys in Vercel variables, `VITE_*` variables, or client source.
+
+`client/vercel.json` rewrites application routes to `index.html`, so direct visits and refreshes on React Router routes resolve to the client application.
+
+### MongoDB Atlas and Upstash
+
+- Create an Atlas database user with access only to the application database and use the Atlas `mongodb+srv://` URI in Render’s `MONGODB_URI`. URL-encode special characters in the username or password. Atlas clusters are replica sets, which supports the application’s MongoDB transactions.
+- Add the Render service’s outbound IP ranges from its Render dashboard to the Atlas project IP access list. If you use Render dedicated outbound IPs, allowlist those. Avoid opening Atlas to all IP addresses unless you have consciously accepted that exposure.
+- In Upstash, copy the connection string from **Connect → TCP**, not the REST URL/token pair. Put its TLS `rediss://` string in Render’s `REDIS_URL`. The current `redis` package client uses this URL for Pub/Sub, simulator leasing and shared chat limits.
+- Keep the Render service, Atlas cluster and Upstash database in nearby regions where possible. Confirm backend logs show successful MongoDB and Redis startup before smoke testing.
+
+### Deployment smoke test
+
+1. Confirm Render reports a healthy service and `GET https://<render-host>/api/health` returns `200` with `{ "status": "ok" }`.
+2. Open the Vercel site and confirm its main document and `/favicon.svg` load without failed requests.
+3. Sign up and log in, then confirm the browser calls the Render API origin and the WebSocket connects using `wss://`.
+4. Observe ball updates and scoreboard changes without reloading. Disconnect/reconnect the browser and confirm missed deliveries replay in increasing sequence order.
+5. Send a chat message, submit a prediction before an over starts, and check the leaderboard after settlement.
+6. Confirm fan credentials cannot use admin simulation routes; log in as the seeded admin and verify simulator status.
+7. Check Render logs for Atlas connection, Redis subscriber connection and simulator startup. Verify there is one simulator timer per process and only one active owner across instances when Redis is enabled.
+8. If Gemini is configured, test commentary, moderation and Ask the Match separately; distinguish provider responses from the deterministic fallback.
+9. Check that no service secrets appear in Vercel build output, browser bundles or logs. User authentication tokens are client session state and must not be confused with service credentials.
 
 ## Build and tests
 
@@ -134,6 +202,8 @@ node server/src/load/redis-reconnect.mjs
 ```
 
 The simulator acceptance script runs for five minutes by default. The WebSocket acceptance script uses 50 clients by default; the Redis multi-instance script expects backend instances on ports 4000 and 4001. Ensure the backend, MongoDB replica set and Redis are running before using these checks. `node server/src/load/gemini-live.mjs all` sends real provider requests and requires an API key and network access; provider failures are reported as failures, not as fallback successes.
+
+Acceptance scripts also accept `API_URL`, `WS_URL`, `WS_URLS`, `CLIENTS` and `DURATION_MS` as test-only overrides. They are not required in Render or Vercel.
 
 ## API overview
 
